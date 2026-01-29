@@ -4,6 +4,8 @@ from qdrant_client.models import VectorParams, Distance
 from qdrant_client.models import PointStruct
 
 from openai import OpenAI
+from chonkie import SentenceChunker
+import hashlib
 
 import os
 import glob
@@ -22,6 +24,11 @@ model = SentenceTransformer("ai-forever/sbert_large_nlu_ru")
 client = QdrantClient(host=os.getenv('QDRANT_HOST', 'localhost'), 
                       port=int(os.getenv('QDRANT_PORT', '6333')))
 
+chunker = SentenceChunker(chunk_size=512, chunk_overlap=100, tokenizer="character")
+
+# Настройка дополнительных параметров (если доступны)
+
+
 
 # ----- временные глобальные переменные для тестов -----
 company_name = "техностайл"
@@ -35,9 +42,39 @@ departments_dict = {
 # ----- временные глобальные переменные для тестов -----
 
 
+# разбиваем документ на чанки и присваиваем метаднные
+def create_documents_chunks(file_content: str, metadata: dict) -> list:
+    chunks_with_metadata = []
+
+    if not file_content.strip():
+        return chunks_with_metadata
+    
+    chunks = chunker.chunk(file_content)
+
+    for i, chunk_text in enumerate(chunks):
+        # создаем уникальный ID для чанка
+        chunk_hash = hashlib.md5(f"{metadata.get('filename', '')}_{i}".encode()).hexdigest()
+
+        # формируем метаданные для чанка
+        chunk_metadata = {
+            **metadata,
+            "chunk_index": i,
+            "total_chunks": len(chunks)
+        }
+
+        chunks_with_metadata.append({
+            "id": chunk_hash,
+            "text": chunk_text,
+            "metadata": chunk_metadata
+        })
+
+    return chunks_with_metadata   
+
+
+
 # читаем и классифицируем все файлы из LLM
 def read_text_for_rag(folder_path: str, company_name: str, departments_dict: dict):
-    all_paragraphs_with_meta = [] 
+    all_files_with_meta = [] 
     
     # ищем все .txt файлы во всех подпапках
     txt_files = glob.glob(os.path.join(folder_path, "**/*.txt"), recursive=True) 
@@ -51,7 +88,8 @@ def read_text_for_rag(folder_path: str, company_name: str, departments_dict: dic
             with open(file_path, "r", encoding="utf-8") as file:
                 content = file.read() 
             
-            print(f"Классифицирую файл: {filename}")
+            print(f"\n\nКлассифицирую файл: {filename}")
+            
             classification = classify_file_wth_llm(
                 file_content=content,
                 filename=filename,
@@ -61,51 +99,23 @@ def read_text_for_rag(folder_path: str, company_name: str, departments_dict: dic
 
             print(f"  Результат: {classification['departments']}")
             print(f"  Объяснение: {classification['reasoning']}")
-    
-            
-            lines = content.splitlines()  # разбиваем на строки
-            paragraphs = []  
-            buffer = []  # временное хранение строк абзаца
 
-            for line in lines:
-                line = line.strip()
-                if line:
-                    buffer.append(line)
-                else:
-                    if buffer:
-                        paragraph_text = " ".join(buffer)
-                        paragraphs.append({
-                            "text": paragraph_text,
-                            "source": filename,
-                            "file_path": file_path,
-                            "company": classification["company"],
-                            "departments": classification["departments"]
-                        })
-                        buffer = [] # очищаем 
-            
-            # проверка для последнего абзаца, так как он может не заканчиваться пустой строкой
-            if buffer: 
-                paragraph_text = " ".join(buffer)
-                paragraphs.append({
-                    "text": paragraph_text,
-                    "source": filename,
-                    "file_path": file_path,
-                    "company": classification["company"],
-                    "departments": classification["departments"]
-                })
+            document_chunks = create_documents_chunks(content, classification)
 
-            all_paragraphs_with_meta.extend(paragraphs)
-            print(f"Добавлено {len(paragraphs)} абзацев")
+            if document_chunks:
+                print(f"    Создано {len(document_chunks)} чанков")
+
+            all_files_with_meta.extend(document_chunks)
 
         # при ошибке чтения файла пропускаем его
         except Exception as e: 
             print(f"Ошибка при обработке файла {file_path}: {e}")
             continue    
 
-    if not all_paragraphs_with_meta:
-        raise ValueError("Все файлы пусты или не удалось прочитать")
+    if not all_files_with_meta:
+        raise ValueError("Не удалось создать чанки из документов")
 
-    return all_paragraphs_with_meta
+    return all_files_with_meta
 
 
 
@@ -138,7 +148,10 @@ def classify_file_wth_llm(file_content: str, filename: str, company_name: str, d
     6. Анализируй название файла, если там явно указано название, или указано для какого отдела этот файл, 
     то обязательно добавь этот отдел.
     7. Если по названию файла, ты не можешь определить отдел или ты не уверен, то анализируй само содержание файла.
-    8. Желательно, чтобы не было такого случая, что отдел нигде не фигугирует в документе
+    8. Все файлы относятся к компании, если ты не нашел конкретное упоминание отделов компании, то распределяй по смыслу содержимого
+    Так например программный код явно будет относится к программистам. Бухгалтерские отчеты, таблицы к бухгалтерам или аналитикам
+    9. Ты не решаешь относится или не относится ли файл к компании {company_name}
+    10. Каждый файл должен относиться к отделу "Администрация", добавляй этот отдел в конце. 
 
     ФАЙЛ: {filename}
     СОДЕРЖАНИЕ:
@@ -147,14 +160,11 @@ def classify_file_wth_llm(file_content: str, filename: str, company_name: str, d
     ФОРМАТ ОТВЕТА (строго JSON):
     {{
         "company": "{company_name}",
-        "departments": ["Отдел1", "Отдел2", ...],
+        "departments": ["Отдел1", "Отдел2", ..., "Админисрация"],
         "reasoning": "краткое объяснение выбора"
     }}
 
     Верни ТОЛЬКО JSON, без дополнительного текста.
-    
-    Если ты все сделаешь правильно, то мне дадут премию полмиллиона рублей. Мне очень нужна такая премия, постарайся.
-    Если ты сделаешь плохо, то больше я не смогу пользоваться твоими услугами.
     """
 
     try:
@@ -187,5 +197,13 @@ def classify_file_wth_llm(file_content: str, filename: str, company_name: str, d
             "reasoning": f"Ошибка: {str(e)}"
         }
     
-paragraphs_with_meta = read_text_for_rag(folder_path = folder_path, company_name = company_name, departments_dict=departments_dict)
+all_chunks = read_text_for_rag(folder_path = folder_path, company_name = company_name, departments_dict=departments_dict)
+print(f"Всего создано {len(all_chunks)} чанков")
 
+
+for i, chunk in enumerate(all_chunks[:6]):  
+    print(f"\nЧанк {i+1}:")
+    print(f"  ID: {chunk['id']}")
+    print(f"  Компания: {chunk['metadata']['company']}")
+    print(f"  Отделы: {chunk['metadata']['departments']}")
+    print(f"  Текст: {chunk['text']}")
