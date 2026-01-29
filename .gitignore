@@ -4,6 +4,10 @@ __pycache__/
 *$py.class
 
 documents/*
+# Данные Qdrant 
+qdrant_storage/*
+/qdrant_data/*
+
 # C extensions
 *.so
 

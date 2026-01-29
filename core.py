@@ -26,8 +26,6 @@ client = QdrantClient(host=os.getenv('QDRANT_HOST', 'localhost'),
 
 chunker = SentenceChunker(chunk_size=512, chunk_overlap=100, tokenizer="character")
 
-# Настройка дополнительных параметров (если доступны)
-
 
 
 # ----- временные глобальные переменные для тестов -----
@@ -97,6 +95,8 @@ def read_text_for_rag(folder_path: str, company_name: str, departments_dict: dic
                 departments_dict=departments_dict
             )
 
+            classification["source_file"] = filename
+
             print(f"  Результат: {classification['departments']}")
             print(f"  Объяснение: {classification['reasoning']}")
 
@@ -151,7 +151,6 @@ def classify_file_wth_llm(file_content: str, filename: str, company_name: str, d
     8. Все файлы относятся к компании, если ты не нашел конкретное упоминание отделов компании, то распределяй по смыслу содержимого
     Так например программный код явно будет относится к программистам. Бухгалтерские отчеты, таблицы к бухгалтерам или аналитикам
     9. Ты не решаешь относится или не относится ли файл к компании {company_name}
-    10. Каждый файл должен относиться к отделу "Администрация", добавляй этот отдел в конце. 
 
     ФАЙЛ: {filename}
     СОДЕРЖАНИЕ:
@@ -160,7 +159,7 @@ def classify_file_wth_llm(file_content: str, filename: str, company_name: str, d
     ФОРМАТ ОТВЕТА (строго JSON):
     {{
         "company": "{company_name}",
-        "departments": ["Отдел1", "Отдел2", ..., "Админисрация"],
+        "departments": ["Отдел1", "Отдел2", ...],
         "reasoning": "краткое объяснение выбора"
     }}
 
@@ -197,13 +196,23 @@ def classify_file_wth_llm(file_content: str, filename: str, company_name: str, d
             "reasoning": f"Ошибка: {str(e)}"
         }
     
-all_chunks = read_text_for_rag(folder_path = folder_path, company_name = company_name, departments_dict=departments_dict)
-print(f"Всего создано {len(all_chunks)} чанков")
 
 
-for i, chunk in enumerate(all_chunks[:6]):  
-    print(f"\nЧанк {i+1}:")
-    print(f"  ID: {chunk['id']}")
-    print(f"  Компания: {chunk['metadata']['company']}")
-    print(f"  Отделы: {chunk['metadata']['departments']}")
-    print(f"  Текст: {chunk['text']}")
+
+
+def initialize_rag(folder_path, company_name, departments_dict):
+    from qdrant_uploader import vectorize_and_upload
+
+    # Получаем чанки
+    print("***Шаг 1. Обработка документов, получение чанков***")
+    chunks = read_text_for_rag(folder_path = folder_path, company_name = company_name, departments_dict=departments_dict)
+    print(f"Всего создано {len(chunks)} чанков")
+
+    # Весторизируем и загружаем в Qdrant
+    print("\n***Шаг 2. Векторизация и загрузка в Qdrant***")
+    vectorize_and_upload(chunks)
+
+    print("\n***RAG инициализирован!***")
+
+
+initialize_rag(folder_path, company_name, departments_dict)
