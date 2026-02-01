@@ -13,6 +13,8 @@ import json
 
 from dotenv import load_dotenv, find_dotenv
 
+from qdrant_uploader import COLLECTION_NAME
+
 
 
 load_dotenv(find_dotenv())
@@ -37,6 +39,10 @@ departments_dict = {
     "Отдел аналитики": ["бизнес аналитик", "аналитик аудитории и взаимодействия с ней"],
     "Отдел hr": ["hr менеджер", "коуч"]
 }
+employee_query = "Какой этап рекрутинга следует после «Поиска и привлечения»?"
+employee_company = "техностайл"
+employee_department ="Отдел hr"
+employee_role = "hr менеджер"
 # ----- временные глобальные переменные для тестов -----
 
 
@@ -145,8 +151,7 @@ def classify_file_wth_llm(file_content: str, filename: str, company_name: str, d
     3. Если информации мало или она общая — не добавляй отдел
     4. Файл может относиться к 1 или к нескольким отделам.
     5. Всегда включай компанию: {company_name}
-    6. Анализируй название файла, если там явно указано название, или указано для какого отдела этот файл, 
-    то обязательно добавь этот отдел.
+    6. Анализируй название файла, если там указано для какого отдела этот файл, то обязательно добавь этот отдел.
     7. Если по названию файла, ты не можешь определить отдел или ты не уверен, то анализируй само содержание файла.
     8. Все файлы относятся к компании, если ты не нашел конкретное упоминание отделов компании, то распределяй по смыслу содержимого
     Так например программный код явно будет относится к программистам. Бухгалтерские отчеты, таблицы к бухгалтерам или аналитикам
@@ -183,9 +188,11 @@ def classify_file_wth_llm(file_content: str, filename: str, company_name: str, d
             return {
                 "company": company_name,
                 "departments": ["Администрация"],  # если LLM не распределит документы по отделам, то видеть их будут только Админы
+                "filename": filename,
                 "reasoning": "Ошибка формата ответа"
             }
 
+        result["filename"] = filename
         return result 
 
     except Exception as e: # ловим все ошибки (API, json и тд.)
@@ -215,4 +222,120 @@ def initialize_rag(folder_path, company_name, departments_dict):
     print("\n***RAG инициализирован!***")
 
 
-initialize_rag(folder_path, company_name, departments_dict)
+
+def generate_answer_from_LLM(employee_query, employee_company, employee_department, employee_role):
+    query_vector = model.encode(employee_query)
+    print("Старт функции")
+
+    results = client.query_points(
+        collection_name=COLLECTION_NAME,
+        query=query_vector.tolist(),
+        limit=20,
+        with_payload=True,
+        with_vectors=False
+    )
+    
+    print(f"Найдено {len(results.points)} чанков из Qdrant")
+
+    filtered_points = []
+
+    for point in results.points:
+
+        if point.payload.get("company") != employee_company:
+            continue
+
+        point_departments = point.payload.get("departments", [])
+        if employee_department in point_departments:
+            filtered_points.append(point)
+            print(f"  Добавлен чанк: {point.payload.get('filename')} (отдел: {point_departments})")
+        else:
+            print(f"  Пропуск: отдел {employee_department} не в {point_departments}")
+    
+    print(f"Отфильтровано по доступу: {len(filtered_points)} чанков")
+
+    if filtered_points:
+        # сортируем по score, берем топ-10 релевантых чанка
+        if hasattr(filtered_points[0], 'score'):
+            filtered_points.sort(key=lambda x: x.score, reverse=True)
+            filtered_points = filtered_points[:10]
+            print(f"После сортировки по score: {len(filtered_points)} чанков")
+
+        # Извлекаем текст, обрабатывая случаи, когда text может быть строкой или словарем
+        context_parts = []
+        for i, r in enumerate(filtered_points):
+            text_data = r.payload.get("text")
+            print(f"  Чанк {i}: тип text = {type(text_data)}")
+            
+            if isinstance(text_data, dict):
+                actual_text = text_data.get("text", "")
+                print(f"    Извлечено из словаря, длина текста: {len(actual_text)}")
+            else:
+                actual_text = str(text_data) if text_data else ""
+                print(f"    Это строка, длина: {len(actual_text)}")
+            
+            context_parts.append(actual_text)
+        
+        context_text = "\n\n".join(context_parts)
+        print('context_text', context_text)
+        
+
+
+
+    system_prompt = f"""
+    Ты — корпоративный ассистент компании. Твоя задача — отвечать сотрудникам на вопросы 
+    исключительно на основе предоставленного контекста из базы знаний.
+
+    ВАЖНО: Тебе предоставлен КОНТЕКСТ, который уже прошел проверку доступа для сотрудника.
+    Сотрудник {employee_role} ({employee_department}) ИМЕЕТ ПРАВО на доступ к этой информации.
+    
+    ТВОИ ИНСТРУКЦИИ:
+    1. Найди ответ на вопрос в предоставленном контексте
+    2. Если нашёл ответ — дай его развернуто, но по контексту. 
+    Не нужно упоминать словосочетания по типу: "согласно контексту" или "исходя из предоствленной информации"
+    3. Если не нашёл — скажи: "В предоставленной информации нет ответа на этот вопрос"
+    4. НЕ ПРИДУМЫВАЙ информацию, используй только контекст
+    5. НЕ ОЦЕНИВАЙ права доступа — система уже это сделала
+
+    
+    ДАННЫЕ СОТРУДНИКА:
+    - Роль: {employee_role}
+    - Отдел: {employee_department}
+    - Все документы ниже уже прошли проверку доступа
+    
+    КОНТЕКСТ (документы, к которым сотрудник имеет доступ):
+    {context_text}
+    """
+
+    user_message = f"Вопрос сотрудника: {employee_query}"
+
+    if not context_text or context_text.strip() == "":
+        return "Извините у вас нет доступа к этой информации"
+
+    try:
+        llm_client = OpenAI(api_key=DEPSEEK_API, base_url="https://api.deepseek.com")
+        
+        response = llm_client.chat.completions.create(
+            model="deepseek-chat",
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_message},
+            ],
+            temperature=0.1,
+            stream=False
+        )
+
+        LLM_answer = response.choices[0].message.content.strip()
+    except Exception as e:
+        LLM_answer = f"Ошибка при запросе к DeepSeek: {str(e)}"
+    
+    return LLM_answer
+
+
+
+    
+def run():
+    # если не нужно заново сортировать документы и отправлять их в qdrant, то нужно закоментирповать строчку ниже
+    #initialize_rag(folder_path, company_name, departments_dict) 
+    print(generate_answer_from_LLM(employee_query, employee_company, employee_department, employee_role))
+
+run()

@@ -81,7 +81,6 @@ def prepare_points(chunks, vectors):
     for idx, (chunk, vector) in enumerate(zip(chunks, vectors)):
         chunk_id = generate_chunk_id(chunk["metadata"])
 
-        # Be resilient: some metadata entries may use 'source_file' instead of 'filename'
         filename = chunk["metadata"].get("filename") or chunk["metadata"].get("source_file") or ""
 
         payload = {
@@ -98,12 +97,6 @@ def prepare_points(chunks, vectors):
             vector=vector.tolist(),
             payload=payload
         )
-
-        logger.info("====================")
-        logger.info(f"filename = {filename}")
-        logger.info(f"chunk_index = {payload['chunk_index']}")
-        logger.info(f"total_chunks = {payload['total_chunks']}")
-        logger.info("====================")
 
         points.append(point)
     
