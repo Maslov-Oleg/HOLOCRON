@@ -1,19 +1,20 @@
 from sentence_transformers import SentenceTransformer
 from qdrant_client import QdrantClient
-from qdrant_client.models import VectorParams, Distance
-from qdrant_client.models import PointStruct
+from qdrant_client.models import VectorParams, Distance, PointStruct, Filter, FieldCondition, MatchValue
 
 from openai import OpenAI
-from chonkie import SentenceChunker
+from chonkie import SentenceChunker, CodeChunker
 import hashlib
 
 import os
 import glob
 import json
+import pandas as pd
 
 from dotenv import load_dotenv, find_dotenv
 
 from qdrant_uploader import COLLECTION_NAME
+from chunker import create_chunks
 
 
 
@@ -21,13 +22,13 @@ load_dotenv(find_dotenv())
 
 DEPSEEK_API = os.getenv('DEEPSEEK_API')
 
-model = SentenceTransformer("ai-forever/sbert_large_nlu_ru")
+model = SentenceTransformer("intfloat/multilingual-e5-base") # ai-forever/sbert_large_nlu_ru
 
 client = QdrantClient(host=os.getenv('QDRANT_HOST', 'localhost'), 
                       port=int(os.getenv('QDRANT_PORT', '6333')))
 
 chunker = SentenceChunker(chunk_size=512, chunk_overlap=100, tokenizer="character")
-
+chunker_code = CodeChunker(chunk_size=512, tokenizer="character", language='python')
 
 
 # ----- временные глобальные переменные для тестов -----
@@ -39,58 +40,119 @@ departments_dict = {
     "Отдел аналитики": ["бизнес аналитик", "аналитик аудитории и взаимодействия с ней"],
     "Отдел hr": ["hr менеджер", "коуч"]
 }
-employee_query = "Какой этап рекрутинга следует после «Поиска и привлечения»?"
+employee_query = """
+Тебе нужно написать код на языке программирования TypeScript.
+Дополни класс AuthService методом getTotalUsers, который должен возвращать общее количество зарегистрированных пользователей. 
+Метод не принимает параметров. Пришли только фунцию, весь код присылать не нужно
+"""
 employee_company = "техностайл"
-employee_department ="Отдел hr"
-employee_role = "hr менеджер"
+employee_department ="Отдел разработки"
+employee_role = "Backend-разработчик"
 # ----- временные глобальные переменные для тестов -----
 
 
-# разбиваем документ на чанки и присваиваем метаднные
-def create_documents_chunks(file_content: str, metadata: dict) -> list:
-    chunks_with_metadata = []
+def find_supported_files(folder_path: str) -> list:
 
-    if not file_content.strip():
-        return chunks_with_metadata
+    extensions = ['*.txt', '*.md', '*.csv', '*.xlsx', 
+                  '*.py', '*.js', '*.ts', '*.java', 
+                  '*.cpp', '*.c', '*.go']
     
-    chunks = chunker.chunk(file_content)
+    all_files = []
+    for ext in extensions:
+        pattern = os.path.join(folder_path, "**", ext)
+        all_files.extend(glob.glob(pattern, recursive=True))
+    
+    if not all_files:
+        print(f"Файлы не найдены в папке: {folder_path}")
+    
+    return all_files
 
-    for i, chunk_text in enumerate(chunks):
-        # создаем уникальный ID для чанка
-        chunk_hash = hashlib.md5(f"{metadata.get('filename', '')}_{i}".encode()).hexdigest()
 
-        # формируем метаданные для чанка
-        chunk_metadata = {
-            **metadata,
-            "chunk_index": i,
-            "total_chunks": len(chunks)
-        }
+def get_content_for_classification(file_path: str, max_size: int = 50000) -> str:
 
-        chunks_with_metadata.append({
-            "id": chunk_hash,
-            "text": chunk_text,
-            "metadata": chunk_metadata
-        })
-
-    return chunks_with_metadata   
-
+    filename = os.path.basename(file_path)
+    
+    # Для таблиц используем pandas
+    if filename.endswith(('.csv', '.xlsx', '.xls')):
+        try:
+            if filename.endswith('.csv'):
+                # Пробуем разные кодировки и разделители для CSV
+                df = None
+                delimiters = [',', ';', '\t', '|']
+                
+                for encoding in ['utf-8', 'cp1251', 'windows-1251', 'latin1']:
+                    for delimiter in delimiters:
+                        try:
+                            df = pd.read_csv(file_path, encoding=encoding, delimiter=delimiter, nrows=50)
+                            # Проверяем, что таблица имеет разумное количество колонок
+                            if len(df.columns) > 1:
+                                break
+                        except (UnicodeDecodeError, pd.errors.ParserError):
+                            continue
+                        except Exception:
+                            continue
+                    if df is not None and len(df.columns) > 1:
+                        break
+                
+                # Если всё ещё не получилось, пробуем с автоматическим определением разделителя
+                if df is None or len(df.columns) == 1:
+                    try:
+                        df = pd.read_csv(file_path, encoding='utf-8', sep=None, engine='python', nrows=50)
+                    except:
+                        pass
+                
+                if df is None or len(df.columns) == 1:
+                    # Если не удалось прочитать как таблицу, пробуем как текст
+                    with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
+                        content = f.read(max_size)
+                    return f"Файл: {filename}\n[Содержание в формате текста/конфигурация]\n{content}"
+            else:  # Excel
+                df = pd.read_excel(file_path, nrows=50)
+            
+            # Создаём текстовое описание для LLM
+            text = f"Файл: {filename}\n"
+            text += f"Формат: Таблица (DataFrame)\n"
+            text += f"Размер: {df.shape[0]} строк × {df.shape[1]} колонок\n"
+            text += f"Столбцы: {', '.join(str(col) for col in df.columns)}\n"
+            text += f"\nПример данных (первые {min(10, len(df))} строк):\n"
+            
+            # Используем to_markdown если доступно, иначе to_string
+            try:
+                text += df.head(10).to_markdown(index=False)
+            except:
+                text += df.head(10).to_string(index=False)
+            
+            return text
+            
+        except Exception as e:
+            # Если полностью не удалось прочитать таблицу, возвращаем хоть какую-то информацию
+            print(f"Ошибка чтения таблицы {file_path}: {e}")
+            return f"Файл: {filename}\n[Таблица не может быть прочитана в формате таблицы]\nОшибка: {str(e)}"
+    
+    # Для остальных файлов - обычное чтение
+    else:
+        try:
+            with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
+                return f.read(max_size)
+        except Exception as e:
+            return f"Ошибка чтения файла: {str(e)}"
 
 
 # читаем и классифицируем все файлы из LLM
 def read_text_for_rag(folder_path: str, company_name: str, departments_dict: dict):
+    # переименовать на all_chunks_with_meta ?
     all_files_with_meta = [] 
-    
-    # ищем все .txt файлы во всех подпапках
-    txt_files = glob.glob(os.path.join(folder_path, "**/*.txt"), recursive=True) 
 
-    if not txt_files:
-        raise FileNotFoundError(f"В папке {folder_path} не найдены txt-файлы")
+    # ищем все поддерживаемые файлы
+    all_files = find_supported_files(folder_path)
     
-    for file_path in txt_files:
+    if not all_files:
+        raise FileNotFoundError(f"В папке {folder_path} не найдены поддерживаемые файлы")
+    
+    for file_path in all_files:
         try:
             filename = os.path.basename(file_path)  # получем имя файла, без пути
-            with open(file_path, "r", encoding="utf-8") as file:
-                content = file.read() 
+            content = get_content_for_classification(file_path)
             
             print(f"\n\nКлассифицирую файл: {filename}")
             
@@ -106,7 +168,8 @@ def read_text_for_rag(folder_path: str, company_name: str, departments_dict: dic
             print(f"  Результат: {classification['departments']}")
             print(f"  Объяснение: {classification['reasoning']}")
 
-            document_chunks = create_documents_chunks(content, classification)
+            # передаем в chunker.py
+            document_chunks = create_chunks(file_path, classification)
 
             if document_chunks:
                 print(f"    Создано {len(document_chunks)} чанков")
@@ -227,37 +290,35 @@ def generate_answer_from_LLM(employee_query, employee_company, employee_departme
     query_vector = model.encode(employee_query)
     print("Старт функции")
 
+    # Запрашиваем у Qdrant только те чанки, которые соответствуют компании и отделу пользователя
+    filter_obj = Filter(must=[
+        FieldCondition(key="company", match=MatchValue(value=employee_company)),
+        FieldCondition(key="departments", match=MatchValue(value=employee_department)),
+    ])
+
     results = client.query_points(
         collection_name=COLLECTION_NAME,
         query=query_vector.tolist(),
-        limit=20,
+        query_filter=filter_obj,
+        limit=30,
         with_payload=True,
         with_vectors=False
     )
-    
-    print(f"Найдено {len(results.points)} чанков из Qdrant")
 
-    filtered_points = []
+    print(f"Найдено {len(results.points)} чанков из Qdrant (фильтр на стороне сервера)")
 
-    for point in results.points:
-
-        if point.payload.get("company") != employee_company:
-            continue
-
-        point_departments = point.payload.get("departments", [])
-        if employee_department in point_departments:
-            filtered_points.append(point)
-            print(f"  Добавлен чанк: {point.payload.get('filename')} (отдел: {point_departments})")
-        else:
-            print(f"  Пропуск: отдел {employee_department} не в {point_departments}")
-    
+    # Результаты уже отфильтрованы по доступу (company + department)
+    filtered_points = results.points or []
     print(f"Отфильтровано по доступу: {len(filtered_points)} чанков")
+    for point in filtered_points:
+        point_departments = point.payload.get("departments", [])
+        print(f"  Добавлен чанк: {point.payload.get('filename')} (отдел: {point_departments})")
 
     if filtered_points:
         # сортируем по score, берем топ-10 релевантых чанка
         if hasattr(filtered_points[0], 'score'):
             filtered_points.sort(key=lambda x: x.score, reverse=True)
-            filtered_points = filtered_points[:10]
+            filtered_points = filtered_points[:20]
             print(f"После сортировки по score: {len(filtered_points)} чанков")
 
         # Извлекаем текст, обрабатывая случаи, когда text может быть строкой или словарем
@@ -338,4 +399,5 @@ def run():
     #initialize_rag(folder_path, company_name, departments_dict) 
     print(generate_answer_from_LLM(employee_query, employee_company, employee_department, employee_role))
 
-run()
+if __name__ == "__main__":
+    run()

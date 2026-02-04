@@ -10,7 +10,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 # Конфигурация
-MODEL_NAME = "ai-forever/sbert_large_nlu_ru"
+MODEL_NAME = "intfloat/multilingual-e5-base" # ai-forever/sbert_large_nlu_ru
 QDRANT_HOST = os.getenv('QDRANT_HOST', 'localhost')
 QDRANT_PORT = os.getenv('QDRANT_PORT', '6333')
 COLLECTION_NAME = "holocron_rag"
